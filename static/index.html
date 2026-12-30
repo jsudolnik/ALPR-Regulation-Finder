@@ -1,0 +1,57 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>ALPR Regulation Finder</title>
+<link rel="stylesheet" href="vendor/maplibre-gl.css">
+<link rel="stylesheet" href="style.css">
+<script type="module" src="app.js"></script>
+</head>
+<body>
+
+<div id="stage">
+  <div id="map" aria-label="World map of license plate readers"></div>
+  <p id="total" hidden></p>
+</div>
+
+<button id="back" type="button" hidden>← Back to world map</button>
+
+<header id="top">
+  <h1>ALPR Regulation Finder</h1>
+  <form id="bar" role="search">
+    <input id="q" type="text" placeholder="City, state, ZIP code, or address" aria-label="City, state, ZIP code, or address" autocomplete="off" maxlength="200">
+    <button id="go">Search</button>
+  </form>
+  <p id="hint" role="status"></p>
+</header>
+
+<main id="cols" hidden>
+  <section class="card" id="left">
+    <h2>Cameras within 10 miles</h2>
+    <div id="num"></div>
+    <div id="numlbl"></div>
+    <ul id="makers"></ul>
+    <p class="small" id="basis"></p>
+  </section>
+  <section class="card" id="mid">
+    <h2>Regulation summary</h2>
+    <div id="badge" aria-live="polite"></div>
+    <h3 id="mtitle"></h3>
+    <p class="small" id="rated"></p>
+    <p class="small" id="contract"></p>
+    <div id="mbody" aria-live="polite"></div>
+  </section>
+  <section class="card" id="right">
+    <h2>Recent ALPR news</h2>
+    <ul class="news" id="news"></ul>
+  </section>
+</main>
+
+<footer id="foot" hidden>
+  <p>Rating rule: a city is rated “Good – contract(s) cancelled” if news reports found by the AI summary say it ended its ALPR contracts without replacing them. Otherwise the rating is the number of mapped cameras within 10 miles of the center of the nearest city with at least 15,000 people. 0–10 = Good, 11–150 = Questionable, more than 150 = Unconstitutional. The label is not a court ruling. Volunteers map the cameras, so an area with few dots may simply not be mapped yet.</p>
+  <p>Cameras: © <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap contributors</a>, the data behind <a href="https://deflock.org" target="_blank" rel="noopener">DeFlock</a>. Cities: <a href="https://www.geonames.org" target="_blank" rel="noopener">GeoNames</a> (CC BY 4.0). Headlines: Google News. Summaries are written by AI from the linked sources and can contain mistakes.</p>
+</footer>
+
+</body>
+</html>
