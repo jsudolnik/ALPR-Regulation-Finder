@@ -57,7 +57,7 @@ Volunteers map the cameras. Some places are not fully mapped, and cameras that w
 - **Address lookup:** OpenStreetMap Nominatim, limited to one request per second
 - **Cities:** [GeoNames](https://www.geonames.org) (CC BY 4.0)
 - **Base map:** OpenFreeMap, drawn with MapLibre GL JS
-- **News:** Google News search feed
+- **News:** Google News search feed. If the nearest city has none, it shows the state capital, or else the nearest large city with some.
 - **Summary:** Claude with web search; the links are the citations returned with its answer, or with Claude Code, links checked against its search results
 
 ## Files

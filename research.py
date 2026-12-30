@@ -18,7 +18,7 @@ from types import SimpleNamespace
 
 import anthropic
 
-from places import USER_AGENT, has_common_name
+from places import USER_AGENT, has_common_name, news_alternatives
 
 MODEL = os.environ.get("CLAUDE_MODEL", "claude-opus-5-6")
 # "auto" uses the Claude API if it is signed in, or else Claude Code on this computer.
@@ -90,6 +90,15 @@ class SummaryError(Exception):
 # ---------- News ----------
 
 _news_cache = {}
+
+
+def find_news(place):
+    """Headlines for a city, or for the first nearby alternative that has some."""
+    for option in [place, *news_alternatives(place)]:
+        articles = fetch_news(option)
+        if articles:
+            return option.city.name, articles
+    return place.city.name, []
 
 
 def fetch_news(place):

@@ -17,6 +17,7 @@ from pathlib import Path
 USER_AGENT = "alpr-map-app/2.0"
 NOMINATIM = "https://nominatim.openstreetmap.org/search"
 REGION_TYPES = {"state", "province", "region", "territory", "country"}
+LARGE_CITY = 100_000  # population
 SAME_CITY_KM = 80  # how far a point may be from the center of the city it belongs to
 EARTH_MILES = 3958.8
 KM_PER_MILE = 1.609344
@@ -32,6 +33,7 @@ class City:
     country: str
     admin1: str
     population: int
+    capital: bool
 
 
 @dataclass(frozen=True)
@@ -64,7 +66,8 @@ def load_cities(path=Path(__file__).parent / "data" / "cities.tsv"):
     with open(path, encoding="utf-8", newline="") as file:
         rows = csv.reader(file, delimiter="\t", quoting=csv.QUOTE_NONE)
         return [
-            City(r[0], r[1], r[2], float(r[3]), float(r[4]), r[5], r[6], int(r[7])) for r in rows
+            City(r[0], r[1], r[2], float(r[3]), float(r[4]), r[5], r[6], int(r[7]), r[8] == "1")
+            for r in rows
         ]
 
 
@@ -90,6 +93,19 @@ def nearest_city(lat, lon, country, names=()):
     ]
     same_country = [pair for pair in distances if pair[1].country == country]
     return min(named or same_country or distances, key=lambda pair: pair[0])[1]
+
+
+def news_alternatives(place, limit=3):
+    """Where to look when a city has no news: its state capital, then the nearest large cities."""
+    home = place.city
+    others = [c for c in CITIES if c.country == home.country and c.id != home.id]
+    others.sort(key=lambda c: miles(home.lat, home.lon, c.lat, c.lon))
+    capital = [c for c in others if c.capital and c.admin1 == home.admin1][:1]
+    large = [c for c in others if c.population >= LARGE_CITY and c not in capital][:limit]
+    return [
+        replace(place, city=c, region=place.region if c.admin1 == home.admin1 else "")
+        for c in capital + large
+    ]
 
 
 def largest_city(result):

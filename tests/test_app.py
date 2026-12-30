@@ -144,6 +144,27 @@ class Summaries(unittest.TestCase):
             research.parse_summary([text("## A\n- b", "javascript:alert(1)")])
 
 
+class News(unittest.TestCase):
+    def find(self, *with_news):
+        home = city("Ken Caryl")
+        place = places.Place("80127", home.lat, home.lon, home, "Colorado", "United States")
+        fetch = lambda option: ["story"] if option.city.name in with_news else []
+        with mock.patch.object(research, "fetch_news", side_effect=fetch):
+            return research.find_news(place)
+
+    def test_own_city_comes_first(self):
+        self.assertEqual(self.find("Ken Caryl", "Denver"), ("Ken Caryl", ["story"]))
+
+    def test_state_capital_is_next(self):
+        self.assertEqual(self.find("Denver", "Lakewood")[0], "Denver")
+
+    def test_then_a_large_city(self):
+        self.assertEqual(self.find("Lakewood")[0], "Lakewood")
+
+    def test_no_news_anywhere(self):
+        self.assertEqual(self.find(), ("Ken Caryl", []))
+
+
 class ClaudeCode(unittest.TestCase):
     def output(self, **result):
         hits = [{"url": "https://a.test/x,1", "title": "A"}, {"url": "https://b.test", "title": "B"}]

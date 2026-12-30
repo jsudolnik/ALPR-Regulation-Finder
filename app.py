@@ -80,7 +80,8 @@ def news(city_id):
     if city_id not in searched:
         return error(404, "unknown_city", "Search for this city first.")
     try:
-        return jsonify(articles=research.fetch_news(searched[city_id]))
+        name, articles = research.find_news(searched[city_id])
+        return jsonify(city=name, articles=articles)
     except (OSError, research.ET.ParseError):
         log.exception("News lookup failed")
         return error(502, "news_failed", "News is unavailable right now.")

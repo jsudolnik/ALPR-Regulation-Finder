@@ -2,7 +2,8 @@ import * as maplibregl from "./vendor/maplibre-gl.mjs";
 
 const WORLD = { center: [-40, 30], zoom: 1.6 };
 const METERS_PER_MILE = 1609.344;
-const DOT_COLOR = "#ff4d4d";
+const DOT_COLOR = "#a855f7";
+const DOT_MIN_ZOOM = 7; // about the size of a state
 const DEFAULT_HINT = "See the license plate readers within 10 miles, and the rules that cover them.";
 const SUMMARY_WAIT = "Searching the web and summarizing what it finds. This can take a minute or two.";
 const CONTRACT_WAIT = "Checking the news for cancelled contracts…";
@@ -90,6 +91,12 @@ function showCameraPopup(event, cameras) {
   new maplibregl.Popup().setLngLat([cameras.lon[i], cameras.lat[i]]).setDOMContent(content).addTo(map);
 }
 
+/** Show the worldwide total only while the map is too far out to show dots. */
+function updateTotal() {
+  const zoomedOut = map && map.getZoom() < DOT_MIN_ZOOM;
+  $("total").hidden = !zoomedOut || !$("total").textContent || document.body.classList.contains("results");
+}
+
 async function startMap() {
   const dark = matchMedia("(prefers-color-scheme: dark)").matches;
   map = new maplibregl.Map({
@@ -115,10 +122,11 @@ async function startMap() {
     id: "cameras",
     type: "circle",
     source: "cameras",
+    minzoom: DOT_MIN_ZOOM,
     paint: {
       "circle-color": DOT_COLOR,
-      "circle-radius": ["interpolate", ["linear"], ["zoom"], 1, 1.2, 6, 2, 10, 4, 14, 7],
-      "circle-opacity": ["interpolate", ["linear"], ["zoom"], 1, 0.45, 8, 0.8],
+      "circle-radius": ["interpolate", ["linear"], ["zoom"], 7, 2.2, 10, 4, 14, 7],
+      "circle-opacity": ["interpolate", ["linear"], ["zoom"], 7, 0.65, 9, 0.85],
       "circle-stroke-color": "#ffffff",
       "circle-stroke-width": ["interpolate", ["linear"], ["zoom"], 9, 0, 12, 1],
     },
@@ -127,8 +135,9 @@ async function startMap() {
   map.on("mouseenter", "cameras", () => (map.getCanvas().style.cursor = "pointer"));
   map.on("mouseleave", "cameras", () => (map.getCanvas().style.cursor = ""));
 
-  $("total").textContent = `${number(cameras.id.length)} mapped cameras worldwide`;
-  $("total").hidden = document.body.classList.contains("results");
+  $("total").textContent = `${number(cameras.id.length)} mapped cameras worldwide. Zoom in to see them.`;
+  map.on("zoom", updateTotal);
+  updateTotal();
 }
 
 const mapReady = startMap().catch((error) => {
@@ -245,27 +254,31 @@ async function loadNews(city, search) {
   const list = $("news");
   list.replaceChildren(el("li", NEWS_WAIT, null, "working"));
   let articles = [];
-  let message = `No recent ALPR headlines found for ${city.name}.`;
+  let source = city.name;
+  let message = `No recent ALPR news found for ${city.name} or nearby cities.`;
   try {
-    ({ articles } = await api(`api/news/${city.id}`));
+    ({ articles, city: source } = await api(`api/news/${city.id}`));
   } catch (error) {
     message = error.message;
   }
   if (search !== currentSearch) return;
   list.replaceChildren();
   if (!articles.length) el("li", message, list);
-  articles.forEach(({ title, source, date, url }) => {
+  else if (source !== city.name) {
+    el("li", `No recent news for ${city.name}. Here’s recent news for ${source}:`, list);
+  }
+  articles.forEach(({ title, source: publisher, date, url }) => {
     const item = el("li", "", list);
     link(title, url, item);
     const day = new Date(`${date}T00:00:00`).toLocaleDateString("en-US", { dateStyle: "medium" });
-    el("span", [source, day].filter(Boolean).join(" · "), item);
+    el("span", [publisher, day].filter(Boolean).join(" · "), item);
   });
 }
 
 function setResultsVisible(visible) {
   document.body.classList.toggle("results", visible);
   ["cols", "foot", "back"].forEach((id) => ($(id).hidden = !visible));
-  $("total").hidden = visible || !$("total").textContent;
+  updateTotal();
 }
 
 /* ---------- Search ---------- */
