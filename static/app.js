@@ -7,7 +7,8 @@ const DOT_MIN_ZOOM = 7; // about the size of a state
 const DEFAULT_HINT = "See the license plate readers within 10 miles, and the rules that cover them.";
 const SUMMARY_WAIT = "Searching the web and summarizing what it finds. This can take a minute or two.";
 const CONTRACT_WAIT = "Checking the news for cancelled contracts…";
-const NEWS_WAIT = "Finding recent headlines…";
+const QUEUE_SECONDS = 8; // between checks while another summary is being written
+const FINAL_ERRORS = ["daily_limit", "visitor_limit", "resting", "not_configured"]; // trying again will not help
 
 const $ = (id) => document.getElementById(id);
 const number = (value) => value.toLocaleString("en-US");
@@ -211,7 +212,6 @@ function renderSummary({ sections, sources, generated, cancelled, rating }) {
     section.items.forEach((item) => {
       const row = el("li", item.text, list);
       addSourceLinks(item, sources, row);
-      if (!item.sources.length) el("span", " (no source linked)", row, "unsourced");
     });
   });
   el("h4", "Sources", body);
@@ -226,12 +226,12 @@ function renderSummaryError(error, city, search) {
   const notice = el("div", "", null, "notice");
   if (error.code === "not_configured") {
     el("strong", "AI summaries are not set up yet", notice);
-    el("div", "No Claude sign-in was found on this computer. The README explains how to add one. The camera count, rating and news still work.", notice);
+    el("div", "The README explains how to turn them on. The map, camera count and rating still work.", notice);
   } else {
     el("strong", "The summary is not available", notice);
     el("div", error.message, notice);
   }
-  if (error.code !== "daily_limit") {
+  if (!FINAL_ERRORS.includes(error.code)) {
     const retry = el("button", "Try again", notice);
     retry.type = "button";
     retry.addEventListener("click", () => loadSummary(city, search));
@@ -242,36 +242,27 @@ function renderSummaryError(error, city, search) {
 async function loadSummary(city, search) {
   $("contract").textContent = CONTRACT_WAIT;
   $("mbody").replaceChildren(el("p", SUMMARY_WAIT, null, "working"));
-  try {
-    const summary = await api(`api/summary/${city.id}`, { method: "POST" });
-    if (search === currentSearch) renderSummary(summary);
-  } catch (error) {
-    if (search === currentSearch) renderSummaryError(error, city, search);
+  for (;;) {
+    try {
+      const summary = await api(`api/summary/${city.id}`, { method: "POST" });
+      if (search === currentSearch) renderSummary(summary);
+      return;
+    } catch (error) {
+      if (search !== currentSearch) return;
+      if (error.code !== "queued") return renderSummaryError(error, city, search);
+      $("mbody").replaceChildren(el("p", error.message, null, "working"));
+    }
+    await new Promise((resolve) => setTimeout(resolve, QUEUE_SECONDS * 1000));
+    if (search !== currentSearch) return;
   }
 }
 
-async function loadNews(city, search) {
-  const list = $("news");
-  list.replaceChildren(el("li", NEWS_WAIT, null, "working"));
-  let articles = [];
-  let source = city.name;
-  let message = `No recent ALPR news found for ${city.name} or nearby cities.`;
-  try {
-    ({ articles, city: source } = await api(`api/news/${city.id}`));
-  } catch (error) {
-    message = error.message;
-  }
-  if (search !== currentSearch) return;
-  list.replaceChildren();
-  if (!articles.length) el("li", message, list);
-  else if (source !== city.name) {
-    el("li", `No recent news for ${city.name}. Here’s recent news for ${source}:`, list);
-  }
-  articles.forEach(({ title, source: publisher, date, url }) => {
-    const item = el("li", "", list);
-    link(title, url, item);
-    const day = new Date(`${date}T00:00:00`).toLocaleDateString("en-US", { dateStyle: "medium" });
-    el("span", [publisher, day].filter(Boolean).join(" · "), item);
+function renderNews(links) {
+  $("news").replaceChildren();
+  links.forEach(({ name, url }) => {
+    const item = el("li", "", $("news"));
+    link(`ALPR news for ${name}`, url, item);
+    el("span", "Opens a Google News search", item);
   });
 }
 
@@ -288,14 +279,18 @@ async function search(query) {
   $("hint").textContent = "Looking up that place…";
   $("go").disabled = true;
   try {
-    const place = await api(`api/locate?${new URLSearchParams({ q: query })}`);
+    const place = await api("api/locate", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ q: query }),
+    });
     if (id !== currentSearch) return;
     $("hint").textContent = "";
     renderPlace(place);
     setResultsVisible(true);
     window.scrollTo({ top: 0 });
     showOnMap(place);
-    loadNews(place.city, id);
+    renderNews(place.news);
     loadSummary(place.city, id);
   } catch (error) {
     if (id === currentSearch) $("hint").textContent = error.message;
@@ -313,9 +308,18 @@ function showWorld() {
   showOnMap(null);
 }
 
+/** The search after "#" in the address bar, which browsers never send to the server. */
+function queryFromUrl() {
+  try {
+    return decodeURIComponent(location.hash.slice(1)).trim();
+  } catch {
+    return ""; // a mistyped link
+  }
+}
+
 /** Show whatever the address bar asks for, so results can be linked to and Back works. */
 function openFromUrl() {
-  const query = new URLSearchParams(location.search).get("q")?.trim();
+  const query = queryFromUrl();
   if (!query) return showWorld();
   $("q").value = query;
   return search(query);
@@ -325,10 +329,10 @@ $("bar").addEventListener("submit", (event) => {
   event.preventDefault();
   const query = $("q").value.trim();
   if (!query) {
-    $("hint").textContent = "Enter a city, state, ZIP code, or address.";
+    $("hint").textContent = "Enter a city, state, or ZIP code.";
     return;
   }
-  history.pushState(null, "", `?${new URLSearchParams({ q: query })}`);
+  history.pushState(null, "", `#${encodeURIComponent(query)}`);
   search(query);
 });
 $("back").addEventListener("click", () => {
@@ -338,4 +342,4 @@ $("back").addEventListener("click", () => {
 window.addEventListener("popstate", openFromUrl);
 
 $("hint").textContent = DEFAULT_HINT;
-if (location.search) openFromUrl();
+if (location.hash) openFromUrl();

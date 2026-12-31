@@ -1,38 +1,41 @@
-"""Live news headlines and a cited, Claude-written regulation summary for a city."""
+"""News links and a cited, Claude-written regulation summary for a city."""
 
 import json
+import logging
 import os
 import re
 import shutil
 import subprocess
 import tempfile
 import threading
-import time
 import urllib.parse
-import urllib.request
-import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
-from email.utils import parsedate_to_datetime
 from pathlib import Path
 from types import SimpleNamespace
 
 import anthropic
 
-from places import USER_AGENT, has_common_name, news_alternatives
+import limits
+from places import city_place, has_common_name, news_city
 
-MODEL = os.environ.get("CLAUDE_MODEL", "claude-opus-5-6")
+log = logging.getLogger(__name__)
+
+MODEL = os.environ.get("CLAUDE_MODEL", "claude-sonnet-5-6")
 # "auto" uses the Claude API if it is signed in, or else Claude Code on this computer.
 # "api" and "claude-code" allow only that one.
 SUMMARY_SOURCE = os.environ.get("SUMMARY_SOURCE", "auto")
 CONTRACT_HEADING = "Contract check"
 CLAUDE_CODE_SECONDS = 240
-MAX_SEARCHES = 6
-MAX_RESUMES = 4
-DAILY_LIMIT = int(os.environ.get("MAX_SUMMARIES_PER_DAY", "50"))
-SUMMARY_SECONDS = 24 * 60 * 60
-NEWS_SECONDS = 30 * 60
-NEWS_LIMIT = 8
-CACHE = Path(__file__).parent / "cache"
+MAX_SEARCHES = 4
+MAX_RESUMES = 1
+MAX_TOKENS = 8000
+SUMMARY_SECONDS = 7 * 24 * 60 * 60
+FAILED_SECONDS = 60 * 60  # how long a city rests after a paid attempt fails
+
+# Dollars per million input and output tokens, and per web search.
+PRICES = {"claude-haiku-5": (0.5, 2.5), "claude-sonnet-5": (2, 10), "claude-opus-5": (5, 25)}
+HIGHEST_PRICE = (10, 50)
+SEARCH_USD = 0.01
 
 NEWS_TERMS = (
     'ALPR OR "license plate reader" OR "license plate readers" OR "Flock Safety" '
@@ -67,8 +70,8 @@ agency, if the city switched to another ALPR vendor, or if you found nothing abo
 
 Each bullet is one or two plain sentences, states a dated fact where possible, and is supported by a \
 search result. Use no bold, links or nested lists. Make clear when a fact is about a nearby agency or the \
-state instead of the city itself. If sources conflict, say so. If you find nothing for a section, write \
-one bullet saying that no public reporting was found. Do not rate the city or give legal conclusions of \
+state instead of the city itself. If sources conflict, say so. If you find nothing for a section, \
+leave that section out. Leave out any claim you have no search result for. Do not rate the city or give legal conclusions of \
 your own."""
 
 
@@ -89,93 +92,50 @@ class SummaryError(Exception):
 
 # ---------- News ----------
 
-_news_cache = {}
+
+def news_links(place):
+    """Google News searches for a city, and for a larger city in case the first finds little."""
+    larger = news_city(place.city)
+    options = [place, city_place(larger)] if larger else [place]
+    return [{"name": option.city.name, "url": _news_url(option)} for option in options]
 
 
-def find_news(place):
-    """Headlines for a city, or for the first nearby alternative that has some."""
-    for option in [place, *news_alternatives(place)]:
-        articles = fetch_news(option)
-        if articles:
-            return option.city.name, articles
-    return place.city.name, []
-
-
-def fetch_news(place):
-    """Recent headlines about ALPRs in a city, newest first."""
+def _news_url(place):
     city = place.city
-    cached = _news_cache.get(city.id)
-    if cached and time.time() - cached[0] < NEWS_SECONDS:
-        return cached[1]
-
     region = f' "{place.region}"' if place.region and has_common_name(city) else ""
     terms = NEWS_TERMS if city.country == "US" else f"{NEWS_TERMS} OR ANPR"
-    query = urllib.parse.urlencode(
-        {"q": f'"{city.name}"{region} ({terms}) when:2y', "hl": "en-US", "gl": "US", "ceid": "US:en"}
-    )
-    request = urllib.request.Request(
-        f"https://news.google.com/rss/search?{query}", headers={"User-Agent": USER_AGENT}
-    )
-    with urllib.request.urlopen(request, timeout=15) as response:
-        articles = parse_news(response.read())
-    _news_cache[city.id] = (time.time(), articles)
-    return articles
-
-
-def parse_news(xml):
-    articles = []
-    # Results arrive by relevance, so keep the best matches before sorting by date.
-    for item in ET.fromstring(xml).findall("./channel/item")[: NEWS_LIMIT * 2]:
-        source = item.findtext("source", "")
-        title = item.findtext("title", "").removesuffix(f" - {source}")
-        url = item.findtext("link", "")
-        try:
-            published = parsedate_to_datetime(item.findtext("pubDate", ""))
-        except ValueError:
-            continue
-        if title and url.startswith("https://"):
-            articles.append(
-                {"title": title, "source": source, "date": published.date().isoformat(), "url": url}
-            )
-    return sorted(articles, key=lambda a: a["date"], reverse=True)[:NEWS_LIMIT]
+    query = {"q": f'"{city.name}"{region} ({terms}) when:2y', "hl": "en-US", "gl": "US", "ceid": "US:en"}
+    return f"https://news.google.com/search?{urllib.parse.urlencode(query)}"
 
 
 # ---------- Summary ----------
 
-_locks = {}
-_locks_guard = threading.Lock()
-_usage = {"day": None, "count": 0}
+_store = limits.open_store()
+_writing = threading.Lock()  # one new summary at a time
+_visitor_summaries = limits.RateLimiter(60 * 60)
 
 
-def summarize(place):
-    """A cited summary for a city, reused for 24 hours."""
-    with _locks_guard:
-        lock = _locks.setdefault(place.city.id, threading.Lock())
-    with lock:  # two people searching the same city share one request
-        path = CACHE / f"summary-{place.city.id}.json"
-        if path.exists() and time.time() - path.stat().st_mtime < SUMMARY_SECONDS:
-            return json.loads(path.read_text(encoding="utf-8"))
-        _count_request()
-        try:
-            summary = parse_summary(_ask(_question(place)))
-        except SummaryError as error:
-            if error.code == "not_configured":  # nothing was billed
-                _usage["count"] -= 1
-            raise
+def summarize(place, visitor):
+    """A cited summary for a city, reused for a week."""
+    if _store is None:
+        raise SummaryError("not_configured", "Storage for the spending limit is not set up.")
+    key, failed = f"summary:{place.city.id}", f"failed:{place.city.id}"
+    if saved := _store.get(key):
+        return json.loads(saved)
+    # The page asks again shortly, so waiting visitors do not hold up the server.
+    if not _writing.acquire(blocking=False):
+        raise SummaryError("queued", "Another summary is being written. This one is next.")
+    try:
+        if saved := _store.get(key):  # finished while this request was arriving
+            return json.loads(saved)
+        if _store.get(failed):
+            raise SummaryError("resting", "The last attempt for this city failed. Try again in an hour.")
+        summary = _ask(_question(place), visitor, failed)
         summary["generated"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
-        CACHE.mkdir(exist_ok=True)
-        path.write_text(json.dumps(summary), encoding="utf-8")
+        _store.set(key, json.dumps(summary), SUMMARY_SECONDS)
         return summary
-
-
-def _count_request():
-    today = datetime.now(timezone.utc).date()
-    with _locks_guard:
-        if _usage["day"] != today:
-            _usage.update(day=today, count=0)
-        if _usage["count"] >= DAILY_LIMIT:
-            raise SummaryError("daily_limit", "Today's limit for new summaries has been reached.")
-        _usage["count"] += 1
+    finally:
+        _writing.release()
 
 
 def _question(place):
@@ -184,27 +144,77 @@ def _question(place):
     return f"Today is {today}. Summarize ALPR use and regulation in {where}."
 
 
-def _ask(question):
+def _ask(question, visitor, failed):
     if SUMMARY_SOURCE == "claude-code":
-        return _ask_claude_code(question)
+        return parse_summary(_ask_claude_code(question))
     try:
-        return _ask_claude(question)
+        return _ask_within_limits(question, visitor, failed)
     except SummaryError as error:
         if SUMMARY_SOURCE == "api" or error.code != "not_configured" or not _find_claude_code():
             raise
-        return _ask_claude_code(question)
+        return parse_summary(_ask_claude_code(question))
 
 
-def _ask_claude(question):
+def _ask_within_limits(question, visitor, failed):
+    """Every paid request goes through here."""
+    if not _visitor_summaries.allow(visitor, limits.PER_VISITOR_HOUR):
+        raise SummaryError(
+            "visitor_limit",
+            f"You can request {limits.PER_VISITOR_HOUR} new summaries an hour. Try again later.",
+        )
+    if reason := limits.reserve(_store):
+        raise SummaryError("daily_limit", reason)
+    usage = []
+    # If the cost cannot be known, for example after a lost connection, the reservation stays.
+    cost = None
+    try:
+        summary = parse_summary(_ask_claude(question, usage))
+        cost = _cost(usage)
+        return summary
+    except SummaryError as error:
+        if error.code != "unknown_cost":
+            cost = _cost(usage)
+        if cost != 0:
+            _store.set(failed, "1", FAILED_SECONDS)
+        raise
+    finally:
+        if cost is not None:
+            limits.settle(_store, cost)
+            log.info("Summary cost about $%.3f", cost)
+
+
+def _cost(usage):
+    """Estimated dollars for a list of (model, usage) pairs, rounded up where unsure."""
+    total = 0
+    for model, used in usage:
+        price = next((p for name, p in PRICES.items() if model.startswith(name)), HIGHEST_PRICE)
+        # With a fallback model, the attempts are itemized. Cached tokens count at full price or more.
+        steps = [[used], used.iterations or []]
+        tokens_in = max(sum(_input_tokens(s) for s in group) for group in steps)
+        tokens_out = max(sum(s.output_tokens for s in group) for group in steps)
+        searches = used.server_tool_use.web_search_requests if used.server_tool_use else 0
+        total += (tokens_in * price[0] + tokens_out * price[1]) / 1_000_000 + searches * SEARCH_USD
+    return total
+
+
+def _input_tokens(used):
+    return (
+        used.input_tokens
+        + (used.cache_creation_input_tokens or 0) * 2
+        + (used.cache_read_input_tokens or 0)
+    )
+
+
+def _ask_claude(question, usage):
     """Run the search-and-summarize request and return all of its content blocks."""
     messages = [{"role": "user", "content": question}]
     blocks = []
     try:
-        client = anthropic.Anthropic()
+        client = anthropic.Anthropic(max_retries=1, timeout=180)
         for _ in range(MAX_RESUMES + 1):
             with client.beta.messages.stream(
                 model=MODEL,
-                max_tokens=16000,
+                max_tokens=MAX_TOKENS,
                 system=SYSTEM,
                 messages=messages,
                 output_config={"effort": "medium"},
@@ -222,6 +232,7 @@ def _ask_claude(question):
                 fallbacks="default",
             ) as stream:
                 response = stream.get_final_message()
+            usage.append((response.model, response.usage))
             blocks += response.content
             if response.stop_reason != "pause_turn":
                 break
@@ -231,16 +242,18 @@ def _ask_claude(question):
     except anthropic.RateLimitError as error:
         raise SummaryError("busy", "Claude is busy. Try again in a minute.") from error
     except anthropic.APIStatusError as error:
-        raise SummaryError("failed", f"Claude returned an error: {error.message}") from error
+        # An error sent partway through a streamed answer has status 200, and may be billed.
+        code = "unknown_cost" if error.status_code < 400 else "failed"
+        raise SummaryError(code, "Claude could not write this summary.") from error
     except anthropic.APIConnectionError as error:
-        raise SummaryError("failed", "Could not reach Claude.") from error
+        raise SummaryError("unknown_cost", "Could not reach Claude.") from error
     except (anthropic.AnthropicError, TypeError) as error:
         if "authentication" not in str(error).lower() and "api_key" not in str(error).lower():
-            raise
+            raise SummaryError("unknown_cost", "Claude could not write this summary.") from error
         raise SummaryError("not_configured", "No Claude credentials were found.") from error
 
     if response.stop_reason != "end_turn":
-        raise SummaryError("failed", f"The summary was not finished ({response.stop_reason}).")
+        raise SummaryError("failed", "Claude did not finish this summary.")
     return blocks
 
 
@@ -294,7 +307,7 @@ def read_claude_code(output):
     if result is None or result.get("is_error"):
         message = (result or {}).get("result") or "Claude Code stopped without an answer."
         code = "not_configured" if "login" in message.lower() else "failed"
-        raise SummaryError(code, message)
+        raise SummaryError(code, "Claude Code could not write this summary.") from RuntimeError(message)
 
     blocks = []
     for line in result["result"].splitlines():
@@ -346,7 +359,8 @@ def parse_summary(blocks):
     for section in sections:
         for entry in section["items"]:
             entry["text"] = entry["text"].strip()
-        section["items"] = [entry for entry in section["items"] if entry["text"]]
+        # Claims without a source are not shown.
+        section["items"] = [entry for entry in section["items"] if entry["text"] and entry["sources"]]
     sections = [section for section in sections if section["items"]]
     checks = [s["items"][0] for s in sections if s["heading"] == CONTRACT_HEADING]
     sections = [section for section in sections if section["heading"] != CONTRACT_HEADING]
@@ -355,6 +369,6 @@ def parse_summary(blocks):
 
     # A cancellation changes the rating, so it only counts with a source behind it.
     cancelled = None
-    if checks and checks[0]["sources"] and checks[0]["text"].upper().startswith("YES:"):
+    if checks and checks[0]["text"].upper().startswith("YES:"):
         cancelled = {**checks[0], "text": checks[0]["text"][4:].strip()}
     return {"sections": sections, "sources": sources, "cancelled": cancelled}

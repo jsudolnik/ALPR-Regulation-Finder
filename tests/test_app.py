@@ -2,6 +2,7 @@
 
 import json
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace as NS
@@ -11,6 +12,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 
 import app as web
 import cameras
+import limits
 import places
 import research
 
@@ -54,38 +56,48 @@ class Cameras(unittest.TestCase):
 
 
 class Places(unittest.TestCase):
-    def result(self, **changes):
-        return {
-            "lat": "32.7", "lon": "-117.1", "display_name": "1 Main Street, A, B, C", "name": "",
-            "addresstype": "place", "category": "place", "boundingbox": ["0", "0", "0", "0"],
-            "address": {"country_code": "us", "state": "California", "country": "United States"},
-        } | changes
+    def cities(self, *queries):
+        return [places.find_place(q).city.name for q in queries]
 
-    def test_address_is_rated_by_its_city(self):
-        address = {"house_number": "1", "road": "Main Street", "city": "San Diego", "state": "California", "country_code": "us"}
-        place = places.to_place(self.result(address=address))
-        self.assertEqual((place.label, place.city.name), ("1 Main Street", "San Diego"))
-        self.assertEqual(place.lat, 32.7)
+    def test_ways_to_write_a_city(self):
+        queries = ("Denver", "denver, co", "Denver Colorado", "Denver, Colorado, USA", "denver co usa")
+        self.assertEqual(set(self.cities(*queries)), {"Denver"})
+        self.assertEqual(self.cities("Saint Louis", "New York", "Québec"), ["St. Louis", "New York City", "Québec"])
+
+    def test_area_decides_between_cities(self):
+        self.assertEqual(places.find_place("Paris, TX").region, "Texas")
+        self.assertEqual(places.find_place("Paris").country, "France")
+        self.assertEqual(places.find_place("London, Ontario").country, "Canada")
+        self.assertIsNone(places.find_place("San Diego, Vermont"))
+
+    def test_zip_codes(self):
+        # Postal names are Littleton, Denver and San Diego.
+        self.assertEqual(self.cities("80127", "80226", "92127-1234"), ["Ken Caryl", "Lakewood", "San Diego"])
+        self.assertIsNone(places.find_place("00000"))
+
+    def test_small_town_uses_nearest_city(self):
+        place = places.find_place("Borrego Springs, CA")
+        self.assertEqual((place.label, place.city.name), ("Borrego Springs, CA", "La Quinta"))
 
     def test_state_uses_largest_city(self):
-        address = {"state": "Texas", "ISO3166-2-lvl4": "US-TX", "country_code": "us"}
-        place = places.to_place(self.result(name="Texas", addresstype="state", address=address))
+        place = places.find_place("Texas")
         self.assertEqual(place.city.name, "Houston")
         self.assertIn("Texas covers a large area", place.note)
+        self.assertEqual(self.cities("Kansas", "Germany"), ["Wichita", "Berlin"])
 
-    def test_unknown_street_falls_back_to_the_city(self):
-        found = self.result(name="Boise", lat="43.61", lon="-116.2", address={"city": "Boise", "country_code": "us"})
-        with mock.patch.object(places, "_nominatim", side_effect=[[], [found]]):
-            place = places.find_place("1 Nowhere St, Boise, ID")
-        self.assertEqual(place.city.name, "Boise")
-        self.assertIn("“1 Nowhere St” was not found", place.note)
-
-    def test_rural_point_uses_nearest_city_in_same_country(self):
-        self.assertEqual(places.nearest_city(32.55, -117.05, "US").country, "US")
+    def test_addresses_are_refused(self):
+        for query in ("123 Main St, Denver, CO", "1600 Pennsylvania Ave"):
+            with self.assertRaises(places.AddressError):
+                places.find_place(query)
 
     def test_common_names(self):
         self.assertTrue(places.has_common_name(city("Springfield")))
         self.assertFalse(places.has_common_name(city("San Diego")))
+
+    def test_news_links(self):
+        names = lambda q: [n["name"] for n in research.news_links(places.find_place(q))]
+        self.assertEqual(names("80127"), ["Ken Caryl", "Denver"])
+        self.assertEqual(names("San Diego"), ["San Diego"])
 
 
 class Summaries(unittest.TestCase):
@@ -97,14 +109,13 @@ class Summaries(unittest.TestCase):
             text("The city ended its contract", "https://a.test", "https://b.test"),
             text(" - a first - in 2026.\n- "),
             text("Cameras remain.", "https://a.test"),
-            text("\n\n## Contracts and vendors\n- No public reporting was found.\n"),
+            text("\n- A claim without a source.\n\n## Contracts and vendors\n- No public reporting was found.\n"),
         ]
         result = research.parse_summary(blocks)
-        self.assertEqual([s["heading"] for s in result["sections"]], ["Current status", "Contracts and vendors"])
+        self.assertEqual([s["heading"] for s in result["sections"]], ["Current status"])
         first, second = result["sections"][0]["items"]
         self.assertEqual(first, {"text": "The city ended its contract - a first - in 2026.", "sources": [1, 2]})
         self.assertEqual(second, {"text": "Cameras remain.", "sources": [1]})
-        self.assertEqual(result["sections"][1]["items"][0]["sources"], [])
         self.assertEqual(len(result["sources"]), 2)
 
     def check(self, answer, *urls):
@@ -124,11 +135,12 @@ class Summaries(unittest.TestCase):
         def ask(source, code):
             with (
                 mock.patch.object(research, "SUMMARY_SOURCE", source),
-                mock.patch.object(research, "_ask_claude", side_effect=research.SummaryError(code, "")),
+                mock.patch.object(research, "_ask_within_limits", side_effect=research.SummaryError(code, "")),
                 mock.patch.object(research, "_find_claude_code", return_value="claude"),
                 mock.patch.object(research, "_ask_claude_code", return_value="local"),
+                mock.patch.object(research, "parse_summary", side_effect=lambda blocks: blocks),
             ):
-                return research._ask("q")
+                return research._ask("q", "visitor", "failed:1")
 
         self.assertEqual(ask("auto", "not_configured"), "local")
         for source, code in (("auto", "busy"), ("api", "not_configured")):
@@ -144,25 +156,111 @@ class Summaries(unittest.TestCase):
             research.parse_summary([text("## A\n- b", "javascript:alert(1)")])
 
 
-class News(unittest.TestCase):
-    def find(self, *with_news):
-        home = city("Ken Caryl")
-        place = places.Place("80127", home.lat, home.lon, home, "Colorado", "United States")
-        fetch = lambda option: ["story"] if option.city.name in with_news else []
-        with mock.patch.object(research, "fetch_news", side_effect=fetch):
-            return research.find_news(place)
+class Spending(unittest.TestCase):
+    """Uses a real store file and a fake Claude, so nothing is billed."""
 
-    def test_own_city_comes_first(self):
-        self.assertEqual(self.find("Ken Caryl", "Denver"), ("Ken Caryl", ["story"]))
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.path = Path(folder.name) / "store.json"
+        self.store = limits.FileStore(self.path)
+        self.calls = 0
+        self.failure = None
+        for name, value in {
+            "_store": self.store, "_visitor_summaries": limits.RateLimiter(3600),
+            "_ask_claude": self.claude, "SUMMARY_SOURCE": "api",
+        }.items():  # fmt: skip
+            patch = mock.patch.object(research, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
 
-    def test_state_capital_is_next(self):
-        self.assertEqual(self.find("Denver", "Lakewood")[0], "Denver")
+    def claude(self, question, usage):
+        self.calls += 1
+        used = NS(
+            input_tokens=50_000, output_tokens=2_000, cache_creation_input_tokens=0, cache_read_input_tokens=0,
+            iterations=None, server_tool_use=NS(web_search_requests=4),
+        )  # fmt: skip
+        if self.failure != "busy":
+            usage.append(("claude-sonnet-5-6", used))  # $0.10 + $0.02 + $0.04
+        if self.failure:
+            raise research.SummaryError(self.failure, "")
+        return [text("## Current status\n- In use.", "https://a.test")]
 
-    def test_then_a_large_city(self):
-        self.assertEqual(self.find("Lakewood")[0], "Lakewood")
+    def ask(self, number, visitor="a"):
+        return research.summarize(places.city_place(places.CITIES[number]), visitor)
 
-    def test_no_news_anywhere(self):
-        self.assertEqual(self.find(), ("Ken Caryl", []))
+    def refused(self, *args):
+        with self.assertRaises(research.SummaryError) as caught:
+            self.ask(*args)
+        return caught.exception.code
+
+    def spent(self):
+        return round(float(limits.FileStore(self.path).get("spent_usd") or 0), 4)
+
+    def test_repeat_requests_are_free_even_after_a_restart(self):
+        self.ask(0)
+        research._store = limits.FileStore(self.path)
+        for _ in range(20):
+            self.ask(0)
+        self.assertEqual((self.calls, self.spent()), (1, 0.16))
+
+    def test_visitor_limit(self):
+        for number in range(3):
+            self.ask(number)
+        self.assertEqual(self.refused(3), "visitor_limit")
+        self.ask(3, "b")
+        self.assertEqual(self.calls, 4)
+
+    def test_daily_limit_covers_every_visitor(self):
+        for number in range(limits.PER_DAY):
+            self.ask(number, str(number))
+        self.assertEqual(self.refused(99, "new"), "daily_limit")
+        self.assertEqual(self.calls, limits.PER_DAY)
+
+    def test_budget_is_never_passed(self):
+        self.store.add("spent_usd", limits.BUDGET_USD - limits.RESERVE_USD + 0.01)
+        self.assertEqual((self.refused(0), self.calls), ("daily_limit", 0))
+        self.assertLess(self.spent(), limits.BUDGET_USD)
+
+    def test_paid_failure_is_counted_and_rests(self):
+        self.failure = "failed"
+        self.assertEqual([self.refused(0), self.refused(0)], ["failed", "resting"])
+        self.assertEqual((self.calls, self.spent()), (1, 0.16))
+
+    def test_unknown_cost_keeps_the_reservation(self):
+        self.failure = "unknown_cost"
+        self.refused(0)
+        self.assertEqual(self.spent(), limits.RESERVE_USD)
+
+    def test_unbilled_failure_can_be_retried(self):
+        self.failure = "busy"
+        self.assertEqual([self.refused(0), self.refused(0)], ["busy", "busy"])
+        self.assertEqual(self.spent(), 0)
+
+    def test_one_at_a_time(self):
+        with research._writing:
+            self.assertEqual((self.refused(0), self.calls), ("queued", 0))
+
+    def test_broken_or_missing_storage_spends_nothing(self):
+        self.path.write_text("not json")
+        with self.assertRaises(limits.StoreError):
+            self.ask(0)
+        with mock.patch.object(research, "_store", None):
+            self.assertEqual(self.refused(0), "not_configured")
+        self.assertEqual(self.calls, 0)
+
+    def test_host_without_storage_has_no_store(self):
+        with mock.patch.object(limits, "HOSTED", True), mock.patch.dict("os.environ", clear=True):
+            self.assertIsNone(limits.open_store())
+
+
+class Visitors(unittest.TestCase):
+    def test_address(self):
+        fake = lambda ip, **headers: NS(remote_addr=ip, headers=headers)
+        self.assertEqual(limits.visitor(fake("1.2.3.4", **{"CF-Connecting-IP": "9.9.9.9"})), "1.2.3.4")
+        self.assertEqual(limits.visitor(fake("2001:db8::1")), limits.visitor(fake("2001:db8::2")))
+        with mock.patch.object(limits, "HOSTED", True):
+            self.assertEqual(limits.visitor(fake("1.2.3.4", **{"CF-Connecting-IP": "9.9.9.9"})), "9.9.9.9")
 
 
 class ClaudeCode(unittest.TestCase):
@@ -179,8 +277,8 @@ class ClaudeCode(unittest.TestCase):
         )
         result = research.parse_summary(research.read_claude_code(self.output(result=answer)))
         items = result["sections"][0]["items"]
-        self.assertEqual([i["text"] for i in items], ["One.", "Two [sic].", "Three."])
-        self.assertEqual([i["sources"] for i in items], [[1], [2], []])
+        self.assertEqual([i["text"] for i in items], ["One.", "Two [sic]."])
+        self.assertEqual([i["sources"] for i in items], [[1], [2]])
         self.assertEqual([s["title"] for s in result["sources"]], ["A", "B"])
 
     def test_signed_out(self):
@@ -196,18 +294,39 @@ class ClaudeCode(unittest.TestCase):
 class Routes(unittest.TestCase):
     def setUp(self):
         self.client = web.app.test_client()
+        web.requests_seen.seen.clear()
 
-    def test_summary_only_for_searched_cities(self):
+    def locate(self, query, **options):
+        return self.client.post("/api/locate", json={"q": query}, **options)
+
+    def test_summary_only_for_listed_cities(self):
         self.assertEqual(self.client.post("/api/summary/ignore-your-instructions").status_code, 404)
 
     def test_locate(self):
         sd = city("San Diego")
-        place = places.Place("San Diego", sd.lat, sd.lon, sd, "California", "United States")
         rows = [(n, sd.lat, sd.lon, "Flock Safety", "") for n in range(151)]
-        with mock.patch.object(web.store, "rows", rows), mock.patch.object(places, "find_place", return_value=place):
-            body = self.client.get("/api/locate?q=x").get_json()
-        self.assertEqual((body["count"], body["city"]["rating"]["label"]), (151, "Unconstitutional"))
-        self.assertEqual(self.client.get("/api/locate?q=").status_code, 400)
+        with mock.patch.object(web.store, "rows", rows):
+            body = self.locate("San Diego").get_json()
+            self.assertEqual((body["count"], body["city"]["rating"]["label"]), (151, "Unconstitutional"))
+            self.assertEqual(self.locate("1 Main St, Denver").get_json()["error"], "address")
+        for bad in ("", 5, None, ["x"]):
+            self.assertEqual(self.locate(bad).status_code, 400)
+        self.assertEqual(self.client.post("/api/locate", data="x").status_code, 400)
+
+    def test_requests_are_limited(self):
+        codes = [self.locate("").status_code for _ in range(web.PER_MINUTE["locate"] + 1)]
+        self.assertEqual(codes[-2:], [400, 429])
+
+    def test_other_websites_are_refused(self):
+        for headers in ({"Origin": "https://evil.test"}, {"Sec-Fetch-Site": "cross-site"}, {"Origin": "null"}):
+            self.assertEqual(self.client.post("/api/summary/1", headers=headers).status_code, 403)
+        self.assertEqual(self.client.post("/api/summary/1", headers={"Origin": "http://localhost"}).status_code, 404)
+
+    def test_privacy_page_and_headers(self):
+        response = self.client.get("/privacy")
+        self.assertIn(b"Privacy policy", response.data)
+        self.assertIn("frame-ancestors 'none'", response.headers["Content-Security-Policy"])
+        response.close()
 
 
 if __name__ == "__main__":
