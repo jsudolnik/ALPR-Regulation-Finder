@@ -12,7 +12,7 @@ python3 -m venv .venv
 .venv/bin/python app.py
 ```
 
-Then open http://127.0.0.1:8000. The first start takes a few seconds to download the camera data.
+Then open http://127.0.0.1:8000. The app starts with the camera data in `data/cameras.csv.gz` and downloads a newer copy in the background.
 
 ### Turn on the AI summaries
 

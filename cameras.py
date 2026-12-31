@@ -10,6 +10,7 @@ import threading
 import time
 import urllib.parse
 import urllib.request
+import zlib
 from collections import Counter
 from pathlib import Path
 
@@ -31,6 +32,9 @@ OVERPASS_QUERY = (
     '[out:csv(::id,::lat,::lon,"manufacturer","operator";false;"|")][timeout:120];'
     'node["surveillance:type"="ALPR"];out;'
 )
+
+# A copy that ships with the app, so it works at once even if the download servers do not answer.
+SNAPSHOT = Path(__file__).parent / "data" / "cameras.csv.gz"
 
 log = logging.getLogger(__name__)
 
@@ -55,6 +59,15 @@ def parse(text):
     return rows
 
 
+def pack(text, updated):
+    """Compress a download, keeping its date in the gzip header (file dates change when copied)."""
+    return gzip.compress(text.encode(), mtime=int(updated))
+
+
+def unpack(data):
+    return gzip.decompress(data).decode(), int.from_bytes(data[4:8], "little")
+
+
 class CameraStore:
     """Keeps every mapped ALPR in memory, with a copy on disk that is refreshed daily."""
 
@@ -65,11 +78,14 @@ class CameraStore:
         self.updated = 0
 
     def start(self):
-        if self.path.exists():
+        for path in (self.path, SNAPSHOT):
             try:
-                self._use(gzip.decompress(self.path.read_bytes()).decode(), self.path.stat().st_mtime)
-            except (OSError, EOFError, UnicodeDecodeError):
-                log.warning("Ignoring an unreadable camera cache")
+                self._use(*unpack(path.read_bytes()))
+                break
+            except FileNotFoundError:
+                continue
+            except (OSError, EOFError, ValueError, zlib.error):
+                log.warning("Ignoring an unreadable camera file: %s", path.name)
         threading.Thread(target=self._refresh_forever, daemon=True).start()
 
     def near(self, lat, lon):
@@ -118,7 +134,7 @@ class CameraStore:
                 self._use(text, time.time())
                 self.path.parent.mkdir(exist_ok=True)
                 partial = self.path.with_suffix(".tmp")
-                partial.write_bytes(gzip.compress(text.encode()))
+                partial.write_bytes(pack(text, self.updated))
                 partial.replace(self.path)
                 log.info("Loaded %d cameras", len(self.rows))
                 return True

@@ -50,6 +50,13 @@ class Cameras(unittest.TestCase):
         with self.assertRaises(ValueError):
             cameras.CameraStore()._use("1|2|3||\n", 0)
 
+    def test_snapshot_is_used_when_there_is_no_saved_download(self):
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(cameras.CameraStore, "_refresh_forever"):
+            store = cameras.CameraStore(Path(folder) / "none.gz")
+            store.start()
+        self.assertGreater(len(store.rows), 100_000)
+        self.assertGreater(store.updated, 1_790_000_000)  # the download's own date
+
     def test_parse_skips_bad_rows_and_reads_quotes(self):
         rows = cameras.parse('<html>\n5|1.5|2.5|"Neology, Inc."|City\n6|x|2||\n')
         self.assertEqual(rows, [(5, 1.5, 2.5, "Neology, Inc.", "City")])
