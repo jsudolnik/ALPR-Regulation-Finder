@@ -16,7 +16,7 @@ Then open http://127.0.0.1:8000. The app starts with the camera data in `data/ca
 
 ### Turn on the AI summaries
 
-The map, counts, ratings and news links work without an account. If you use Claude Code (including the VS Code extension) on the same computer, summaries work without any setup. They count toward your Claude plan's usage limits, and this is only for testing on your own computer.
+The map, counts and ratings work without an account. News articles come with the summaries. If you use Claude Code (including the VS Code extension) on the same computer, summaries work without any setup. They count toward your Claude plan's usage limits, and this is only for testing on your own computer.
 
 For anything other people can reach, use the Claude API, which is billed to your Claude Console account. The app prefers it when it is signed in. Sign in one of these ways before starting the app:
 
@@ -73,7 +73,7 @@ Volunteers map the cameras. Some places are not fully mapped, and cameras that w
 - **Cameras:** OpenStreetMap, the open database behind [DeFlock](https://deflock.org), refreshed daily (© OpenStreetMap contributors, ODbL)
 - **Cities, states and ZIP codes:** [GeoNames](https://www.geonames.org) (CC BY 4.0), stored in `data/`. Searches are not sent to any other service.
 - **Base map:** OpenFreeMap, drawn with MapLibre GL JS
-- **News:** links to Google News searches for the city and, for a smaller city, its state capital or the nearest large city
+- **News:** articles Claude finds while writing the summary. Titles, links and dates come from its search results. If a city has few, articles from nearby are added and marked. Links to Google News searches are shown below them.
 - **Summary:** Claude with web search; the links are the citations returned with its answer, or with Claude Code, links checked against its search results
 
 ## Files

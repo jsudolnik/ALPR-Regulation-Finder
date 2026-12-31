@@ -4,6 +4,7 @@ import json
 import sys
 import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest import mock
@@ -133,6 +134,32 @@ class Summaries(unittest.TestCase):
         result = self.check("YES: The council ended it.", "https://a.test")
         self.assertEqual(result["cancelled"], {"text": "The council ended it.", "sources": [1]})
         self.assertEqual([s["heading"] for s in result["sections"]], ["Current status"])
+
+    def test_news_articles(self):
+        hits = [NS(url="https://a.test", page_age="May 1, 2026"), NS(url="https://n.test", page_age=None)]
+        blocks = [
+            NS(type="web_search_tool_result", content=hits),
+            NS(type="web_search_tool_result", content=NS(error_code="unavailable")),
+            text("## Current status\n- In use.", "https://s.test"),
+            text("\n## Recent news\n- The council voted.", "https://a.test"),
+            text("\n- NEARBY: Denver voted.", "https://n.test"),
+            text("\n- The same story.", "https://a.test"),
+            text("\n- No source."),
+        ]
+        result = research.parse_summary(blocks)
+        self.assertEqual([(n["url"], n["date"], n["text"], n["nearby"]) for n in result["news"]], [
+            ("https://a.test", "2026-05", "The council voted.", False),
+            ("https://n.test", "", "Denver voted.", True),
+        ])  # fmt: skip
+        self.assertEqual([s["url"] for s in result["sources"]], ["https://s.test"])
+        self.assertEqual([s["heading"] for s in result["sections"]], ["Current status"])
+
+    def test_article_dates(self):
+        week_ago = f"{datetime.now(timezone.utc) - timedelta(days=7):%Y-%m}"
+        plain = "https://a.test/story"
+        self.assertEqual([research._date(plain, age) for age in ("7 days ago", "1 week ago")], [week_ago] * 2)
+        self.assertEqual([research._date(plain, age) for age in ("2 months ago", None)], ["", ""])
+        self.assertEqual(research._date("https://a.test/2026/11/16/story/", "44 days ago"), "2026-11-16")
 
     def test_not_cancelled(self):
         self.assertIsNone(self.check("NO: It switched vendor.", "https://a.test")["cancelled"])

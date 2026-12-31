@@ -9,7 +9,7 @@ import subprocess
 import tempfile
 import threading
 import urllib.parse
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -25,6 +25,8 @@ MODEL = os.environ.get("CLAUDE_MODEL", "claude-sonnet-5-6")
 # "api" and "claude-code" allow only that one.
 SUMMARY_SOURCE = os.environ.get("SUMMARY_SOURCE", "auto")
 CONTRACT_HEADING = "Contract check"
+NEWS_HEADING = "Recent news"
+NEWS_LIMIT = 6
 CLAUDE_CODE_SECONDS = 240
 MAX_SEARCHES = 4
 MAX_RESUMES = 1
@@ -62,11 +64,20 @@ Then write the summary in exactly this format, with no introduction or closing r
 - one to three bullets: lawsuits, audits, misuse or public debate
 ## {CONTRACT_HEADING}
 - exactly one bullet that starts with "YES:" or "NO:", then one sentence giving the reason
+## {NEWS_HEADING}
+- three to {NEWS_LIMIT} bullets, newest first: one news article each, saying in one short sentence what it reports
 
 Answer YES only if reporting shows that this city's own government has ended, cancelled or declined to \
 renew its ALPR contract, or has made a final decision to do so, and no other ALPR contract of the city \
 replaces it. Answer NO if a cancellation is only proposed or debated, if it was a different city or \
 agency, if the city switched to another ALPR vendor, or if you found nothing about it.
+
+Use one search just for recent news. Under "{NEWS_HEADING}", list only articles by news organizations that \
+are mainly about ALPRs and were published in the last two years. Leave out vendor marketing, government \
+pages, maps and general crime stories. Cite only the article itself, use each article once, \
+and leave out its date and publisher, which are shown separately. Prefer \
+articles about this city. If there are fewer than three, add articles about the nearby places named in the \
+request, and start each of those bullets with "NEARBY:".
 
 Each bullet is one or two plain sentences, states a dated fact where possible, and is supported by a \
 search result. Use no bold, links or nested lists. Make clear when a fact is about a nearby agency or the \
@@ -119,7 +130,7 @@ def summarize(place, visitor):
     """A cited summary for a city, reused for a week."""
     if _store is None:
         raise SummaryError("not_configured", "Storage for the spending limit is not set up.")
-    key, failed = f"summary:{place.city.id}", f"failed:{place.city.id}"
+    key, failed = f"summary-with-news:{place.city.id}", f"failed:{place.city.id}"
     if saved := _store.get(key):
         return json.loads(saved)
     # The page asks again shortly, so waiting visitors do not hold up the server.
@@ -141,7 +152,12 @@ def summarize(place, visitor):
 def _question(place):
     where = ", ".join(filter(None, [place.city.name, place.region, place.country]))
     today = datetime.now(timezone.utc).strftime("%B %d, %Y")
-    return f"Today is {today}. Summarize ALPR use and regulation in {where}."
+    larger = news_city(place.city)
+    nearby = " or ".join(filter(None, [larger and larger.name, f"elsewhere in {place.region or place.country}"]))
+    return (
+        f"Today is {today}. Summarize ALPR use and regulation in {where}. "
+        f"Nearby places for news, if needed: {nearby}."
+    )
 
 
 def _ask(question, visitor, failed):
@@ -363,7 +379,8 @@ def parse_summary(blocks):
         section["items"] = [entry for entry in section["items"] if entry["text"] and entry["sources"]]
     sections = [section for section in sections if section["items"]]
     checks = [s["items"][0] for s in sections if s["heading"] == CONTRACT_HEADING]
-    sections = [section for section in sections if section["heading"] != CONTRACT_HEADING]
+    news = [entry for s in sections if s["heading"] == NEWS_HEADING for entry in s["items"]]
+    sections = [s for s in sections if s["heading"] not in (CONTRACT_HEADING, NEWS_HEADING)]
     if not sections or not sources:
         raise SummaryError("failed", "Claude did not return a summary backed by sources.")
 
@@ -371,4 +388,48 @@ def parse_summary(blocks):
     cancelled = None
     if checks and checks[0]["text"].upper().startswith("YES:"):
         cancelled = {**checks[0], "text": checks[0]["text"][4:].strip()}
-    return {"sections": sections, "sources": sources, "cancelled": cancelled}
+    articles = _articles(news, sources, blocks)
+    # Articles have their own list, so the numbered sources stop at the last one the summary uses.
+    used = [n for s in sections for entry in s["items"] for n in entry["sources"]]
+    used += cancelled["sources"] if cancelled else []
+    return {
+        "sections": sections, "sources": sources[: max(used)], "cancelled": cancelled, "news": articles,
+    }  # fmt: skip
+
+
+def _articles(entries, sources, blocks):
+    """News articles, with titles, links and dates taken from the search results, not from the answer."""
+    dates = {}
+    for block in blocks:
+        if block.type == "web_search_tool_result" and isinstance(block.content, list):
+            dates |= {hit.url: _date(hit.url, hit.page_age) for hit in block.content}
+    articles = {}
+    for entry in entries:
+        source = sources[entry["sources"][0] - 1]
+        nearby = entry["text"].upper().startswith("NEARBY:")
+        articles.setdefault(
+            source["url"],
+            {
+                **source,
+                "date": dates.get(source["url"]) or _date(source["url"], None),
+                "text": entry["text"][7:].strip() if nearby else entry["text"],
+                "nearby": nearby,
+            },
+        )
+    newest_first = sorted(articles.values(), key=lambda a: a["date"], reverse=True)
+    return newest_first[:NEWS_LIMIT]
+
+
+def _date(url, age):
+    """When an article was published: "2026-05-01" if its link says so, or else "2026-05".
+
+    The search's own ages ("7 days ago") can be a few days off, so only their month is used.
+    """
+    if day := re.search(r"/(20\d\d)/(0[1-9]|1[0-2])/(0[1-9]|[12]\d|3[01])(?=/|$)", url):
+        return "-".join(day.groups())
+    if ago := re.fullmatch(r"(\d+) (hour|day|week)s? ago", age or ""):
+        return f"{datetime.now(timezone.utc) - timedelta(**{f'{ago[2]}s': int(ago[1])}):%Y-%m}"
+    try:
+        return f"{datetime.strptime(age or '', '%B %d, %Y'):%Y-%m}"
+    except ValueError:
+        return ""

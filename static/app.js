@@ -7,6 +7,7 @@ const DOT_MIN_ZOOM = 7; // about the size of a state
 const DEFAULT_HINT = "See the license plate readers within 10 miles, and the rules that cover them.";
 const SUMMARY_WAIT = "Searching the web and summarizing what it finds. This can take a minute or two.";
 const CONTRACT_WAIT = "Checking the news for cancelled contracts…";
+const NEWS_WAIT = "Finding relevant articles…";
 const QUEUE_SECONDS = 8; // between checks while another summary is being written
 const FINAL_ERRORS = ["daily_limit", "visitor_limit", "resting", "not_configured"]; // trying again will not help
 
@@ -221,7 +222,7 @@ function renderSummary({ sections, sources, generated, cancelled, rating }) {
   el("p", `Written by AI from the sources above on ${time}. Check the sources before relying on it.`, body, "small");
 }
 
-function renderSummaryError(error, city, search) {
+function renderSummaryError(error, place, search) {
   $("contract").textContent = "Could not check for cancelled contracts, so the rating uses the camera count only.";
   const notice = el("div", "", null, "notice");
   if (error.code === "not_configured") {
@@ -234,22 +235,30 @@ function renderSummaryError(error, city, search) {
   if (!FINAL_ERRORS.includes(error.code)) {
     const retry = el("button", "Try again", notice);
     retry.type = "button";
-    retry.addEventListener("click", () => loadSummary(city, search));
+    retry.addEventListener("click", () => loadSummary(place, search));
   }
   $("mbody").replaceChildren(notice);
 }
 
-async function loadSummary(city, search) {
+async function loadSummary(place, search) {
+  const { city } = place;
+  $("news").replaceChildren(el("li", NEWS_WAIT, null, "working"));
   $("contract").textContent = CONTRACT_WAIT;
   $("mbody").replaceChildren(el("p", SUMMARY_WAIT, null, "working"));
   for (;;) {
     try {
       const summary = await api(`api/summary/${city.id}`, { method: "POST" });
-      if (search === currentSearch) renderSummary(summary);
+      if (search !== currentSearch) return;
+      renderSummary(summary);
+      renderNews(place, summary.news, summary.news.length ? "" : `No recent ALPR articles found for ${city.name}.`);
       return;
     } catch (error) {
       if (search !== currentSearch) return;
-      if (error.code !== "queued") return renderSummaryError(error, city, search);
+      if (error.code !== "queued") {
+        renderSummaryError(error, place, search);
+        renderNews(place, [], "Articles are found along with the AI summary, which is not available right now.");
+        return;
+      }
       $("mbody").replaceChildren(el("p", error.message, null, "working"));
     }
     await new Promise((resolve) => setTimeout(resolve, QUEUE_SECONDS * 1000));
@@ -257,13 +266,30 @@ async function loadSummary(city, search) {
   }
 }
 
-function renderNews(links) {
+function renderArticle(article) {
+  const item = el("li", "", $("news"));
+  link(article.title, article.url, item);
+  const site = new URL(article.url).hostname.replace(/^www\./, "");
+  const [year, month, dayOfMonth] = article.date.split("-");
+  const format = { year: "numeric", month: "short", day: dayOfMonth && "numeric" };
+  const day = article.date && new Date(year, month - 1, dayOfMonth || 1).toLocaleDateString("en-US", format);
+  el("span", [site, day].filter(Boolean).join(" · "), item);
+  el("p", article.text, item);
+}
+
+/** Articles found while writing the summary, those about the city first. */
+function renderNews(place, articles, message) {
+  const own = articles.filter((article) => !article.nearby);
+  const nearby = articles.filter((article) => article.nearby);
   $("news").replaceChildren();
-  links.forEach(({ name, url }) => {
-    const item = el("li", "", $("news"));
-    link(`ALPR news for ${name}`, url, item);
-    el("span", "Opens a Google News search", item);
-  });
+  if (message) el("li", message, $("news"));
+  own.forEach(renderArticle);
+  if (nearby.length) {
+    el("li", own.length ? "From nearby:" : `No recent news found for ${place.city.name}. Here’s recent news from nearby:`, $("news"));
+    nearby.forEach(renderArticle);
+  }
+  const more = el("li", "", $("news"), "more");
+  place.news.forEach(({ name, url }) => link(`Search Google News for ${name}`, url, more));
 }
 
 function setResultsVisible(visible) {
@@ -290,8 +316,7 @@ async function search(query) {
     setResultsVisible(true);
     window.scrollTo({ top: 0 });
     showOnMap(place);
-    renderNews(place.news);
-    loadSummary(place.city, id);
+    loadSummary(place, id);
   } catch (error) {
     if (id === currentSearch) $("hint").textContent = error.message;
   } finally {
